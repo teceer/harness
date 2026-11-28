@@ -108,8 +108,16 @@ func dialLive(ctx context.Context, h config.Huddle, system string, tools []liveT
 				"languageCode": "pl-PL",
 			},
 		},
-		"systemInstruction":        map[string]any{"parts": []map[string]string{{"text": system}}},
-		"tools":                    []map[string]any{{"functionDeclarations": tools}},
+		"systemInstruction": map[string]any{"parts": []map[string]string{{"text": system}}},
+		"tools":             []map[string]any{{"functionDeclarations": tools}},
+		// Low start sensitivity and a longer speech prefix: a short noise,
+		// a cough or a word from the room does not count as the user speaking.
+		"realtimeInputConfig": map[string]any{"automaticActivityDetection": map[string]any{
+			"startOfSpeechSensitivity": "START_SENSITIVITY_LOW",
+			"endOfSpeechSensitivity":   "END_SENSITIVITY_LOW",
+			"prefixPaddingMs":          300,
+			"silenceDurationMs":        800,
+		}},
 		"inputAudioTranscription":  map[string]any{"languageCodes": []string{"pl-PL"}},
 		"outputAudioTranscription": map[string]any{},
 		"contextWindowCompression": map[string]any{"slidingWindow": map[string]any{}},
