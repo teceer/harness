@@ -56,8 +56,12 @@ func cmdServe(args []string) error {
 		if err != nil {
 			return err
 		}
-		srv := &webServer{cfg: cfg, st: st, token: token, hub: newRemoteHub(cfg), huddles: newHuddleManager(cfg, st)}
+		srv := &webServer{cfg: cfg, st: st, token: token, hub: newRemoteHub(cfg), huddles: newHuddleManager(cfg, st), klaudia: newKlaudiaManager(cfg, st)}
 		srv.hub.start(context.Background())
+		srv.klaudia.huddles = srv.huddles
+		srv.klaudia.pushFn = func(title, body string) error {
+			return srv.deliverPush(store.Session{}, title, body, "")
+		}
 		mux := http.NewServeMux()
 		srv.routes(mux)
 
@@ -81,6 +85,7 @@ func cmdServe(args []string) error {
 
 		if !*noNotify {
 			go srv.watch()
+			go srv.klaudia.runReminders(context.Background())
 		}
 		stop := make(chan os.Signal, 1)
 		signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -142,7 +147,8 @@ type webServer struct {
 	token string
 	hub   *remoteHub // sessions of the remote hosts; nil without any
 
-	huddles *huddleManager // voice calls; nil outside serve
+	huddles *huddleManager  // voice calls; nil outside serve
+	klaudia *klaudiaManager // the desk voice assistant; nil outside serve
 
 	pushOnce gosync.Once
 	push     *pushTokens
@@ -200,6 +206,9 @@ func (s *webServer) routes(mux *http.ServeMux) {
 	mux.Handle("POST /api/sessions/{id}/unread", s.sess(s.markRead(true)))
 	if s.huddles != nil {
 		s.huddleRoutes(mux)
+	}
+	if s.klaudia != nil {
+		s.klaudiaRoutes(mux)
 	}
 	mux.Handle("POST /api/push/register", s.auth(s.pushRegister))
 	mux.Handle("POST /api/push/unregister", s.auth(s.pushUnregister))
@@ -764,6 +773,9 @@ func (s *webServer) watch() {
 			was[x.ID] = x.Status
 			if first || !known || prev == x.Status {
 				continue
+			}
+			if s.klaudia != nil {
+				s.klaudia.sessionEvent(x, prev)
 			}
 			switch {
 			case x.Status == store.Waiting:

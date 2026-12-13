@@ -100,3 +100,19 @@ url = "box.example"
 		t.Errorf("remotes leaked into profiles: %v", c.ProfileNames())
 	}
 }
+
+func TestKlaudiaDefaults(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HARNESS_HOME", home)
+	c, err := Load(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if k := c.Klaudia; !k.Announce() || k.AnnounceDelay != 20 || k.AwayAfter != 5 || k.PresenceEntity != "" {
+		t.Errorf("defaults: %+v", k)
+	}
+	os.WriteFile(filepath.Join(home, "config.toml"), []byte("[klaudia]\nannounce_agents = false\naway_after = 2\n"), 0o644)
+	if c, _ = Load(false); c.Klaudia.Announce() || c.Klaudia.AwayAfter != 2 {
+		t.Errorf("set: %+v", c.Klaudia)
+	}
+}

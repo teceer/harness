@@ -76,9 +76,39 @@ type Config struct {
 	Remotes map[string]Remote `toml:"remotes"`
 	// Huddle is the voice call between an agent and the phone.
 	Huddle Huddle `toml:"huddle"`
+	// Klaudia is the voice assistant on the desk: it oversees the sessions,
+	// delegates to an orchestrator session and drives Home Assistant.
+	Klaudia Klaudia `toml:"klaudia"`
 
 	Home string `toml:"-"`
 }
+
+// Klaudia configures the desk voice assistant. Its voice model and key
+// come from [huddle]; only the voice can differ.
+type Klaudia struct {
+	// Dir is where the orchestrator session runs (its CLAUDE.md says what
+	// it is), default ~/teceer/klaudia.
+	Dir   string `toml:"dir"`
+	Voice string `toml:"voice"` // prebuilt voice, default Kore
+	// Home Assistant: base URL and a file with a long-lived access token.
+	HAURL       string `toml:"ha_url"`
+	HATokenFile string `toml:"ha_token_file"`
+	// AnnounceAgents makes Klaudia say on her own when a session finishes
+	// its turn or starts waiting for the user (default true). Notices that
+	// come within AnnounceDelay seconds (default 20) are said together.
+	AnnounceAgents *bool `toml:"announce_agents"`
+	AnnounceDelay  int   `toml:"announce_delay"`
+	// PresenceEntity is a Home Assistant entity (e.g. a presence sensor at
+	// the desk) that says whether the user is there; without it, the user
+	// is there while the Mac client is connected.
+	PresenceEntity string `toml:"presence_entity"`
+	// AwayAfter is how many minutes a message may wait unheard (Klaudia
+	// woke, nobody listened) before it goes to the phone (default 5).
+	AwayAfter int `toml:"away_after"`
+}
+
+// Announce reports whether Klaudia announces session events by herself.
+func (k Klaudia) Announce() bool { return k.AnnounceAgents == nil || *k.AnnounceAgents }
 
 // Huddle configures voice calls: the agent rings the phone (CallKit over an
 // APNs VoIP push) or the user calls a session, and a realtime voice model
@@ -144,6 +174,14 @@ roots = ["~/code"]
 # max_per_hour = 3
 # noise_gate = 250        # phone audio quieter than this (RMS) is silence
 # barge_in_gate = 900     # ...and quieter than this cannot interrupt the voice
+
+# Klaudia, the desk voice assistant (voice and key come from [huddle]).
+# [klaudia]
+# ha_url = "http://homeassistant.local:8123"
+# announce_agents = true                    # say when a session finishes or waits
+# announce_delay = 20                       # seconds: notices within it are said together
+# presence_entity = "binary_sensor.desk_presence"  # default: the Mac client is connected
+# away_after = 5                            # minutes unheard before a message goes to the phone
 `
 
 // HarnessHome is where config, state and logs live (HARNESS_HOME overrides).
@@ -237,6 +275,24 @@ func Load(create bool) (*Config, error) {
 	}
 	if h.RingSeconds <= 0 {
 		h.RingSeconds = 45
+	}
+	k := &c.Klaudia
+	if k.Dir == "" {
+		k.Dir = "~/teceer/klaudia"
+	}
+	k.Dir = Expand(k.Dir)
+	if k.Voice == "" {
+		k.Voice = "Kore"
+	}
+	if k.HATokenFile == "" {
+		k.HATokenFile = filepath.Join(home, "ha-token")
+	}
+	k.HATokenFile = Expand(k.HATokenFile)
+	if k.AnnounceDelay <= 0 {
+		k.AnnounceDelay = 20
+	}
+	if k.AwayAfter <= 0 {
+		k.AwayAfter = 5
 	}
 	for name, p := range c.Profiles {
 		p.Name = name
