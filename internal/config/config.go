@@ -76,8 +76,23 @@ type Config struct {
 	Remotes map[string]Remote `toml:"remotes"`
 	// Huddle is the voice call between an agent and the phone.
 	Huddle Huddle `toml:"huddle"`
+	// Klaudia is the voice assistant on the desk: it oversees the sessions,
+	// delegates to an orchestrator session and drives Home Assistant.
+	Klaudia Klaudia `toml:"klaudia"`
 
 	Home string `toml:"-"`
+}
+
+// Klaudia configures the desk voice assistant. Its voice model and key
+// come from [huddle]; only the voice can differ.
+type Klaudia struct {
+	// Dir is where the orchestrator session runs (its CLAUDE.md says what
+	// it is), default ~/teceer/klaudia.
+	Dir   string `toml:"dir"`
+	Voice string `toml:"voice"` // prebuilt voice, default Kore
+	// Home Assistant: base URL and a file with a long-lived access token.
+	HAURL       string `toml:"ha_url"`
+	HATokenFile string `toml:"ha_token_file"`
 }
 
 // Huddle configures voice calls: the agent rings the phone (CallKit over an
@@ -238,6 +253,18 @@ func Load(create bool) (*Config, error) {
 	if h.RingSeconds <= 0 {
 		h.RingSeconds = 45
 	}
+	k := &c.Klaudia
+	if k.Dir == "" {
+		k.Dir = "~/teceer/klaudia"
+	}
+	k.Dir = Expand(k.Dir)
+	if k.Voice == "" {
+		k.Voice = "Kore"
+	}
+	if k.HATokenFile == "" {
+		k.HATokenFile = filepath.Join(home, "ha-token")
+	}
+	k.HATokenFile = Expand(k.HATokenFile)
 	for name, p := range c.Profiles {
 		p.Name = name
 		for i, r := range p.Roots {
