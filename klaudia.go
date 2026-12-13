@@ -87,8 +87,9 @@ func (s *webServer) klaudiaLive(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	c.SetReadLimit(1 << 20)
-	s.logAction(r, "klaudia: client connected")
-	s.klaudia.serveClient(c)
+	aec := r.URL.Query().Get("aec") != "0"
+	s.logAction(r, "klaudia: client connected (echo cancellation %v)", aec)
+	s.klaudia.serveClient(c, aec)
 }
 
 // klaudiaEvents is a server-sent event stream for the Mac client: "wake"
@@ -231,7 +232,7 @@ func (k *klaudiaManager) say(text string) {
 
 // serveClient runs one client connection. A new one replaces the old; the
 // voice starts with the first and stops shortly after the last goes away.
-func (k *klaudiaManager) serveClient(c *websocket.Conn) {
+func (k *klaudiaManager) serveClient(c *websocket.Conn, aec bool) {
 	k.mu.Lock()
 	if old := k.client; old != nil {
 		old.Close(websocket.StatusPolicyViolation, "replaced by a new connection")
@@ -254,7 +255,7 @@ func (k *klaudiaManager) serveClient(c *websocket.Conn) {
 		k.toClient(map[string]string{"type": "state", "state": "live"})
 	}
 
-	k.readClient(c)
+	k.readClient(c, aec)
 
 	k.mu.Lock()
 	current := k.clientGen == gen
@@ -284,9 +285,15 @@ func (k *klaudiaManager) sleepSoon(gen int) {
 	})
 }
 
-func (k *klaudiaManager) readClient(c *websocket.Conn) {
+// readClient forwards the microphone. With the Mac's echo cancellation the
+// gate can be gentle; without it (the iPhone's microphone over Continuity)
+// it is as strict as on a phone call, so her own voice does not cut her off.
+func (k *klaudiaManager) readClient(c *websocket.Conn, aec bool) {
 	ctx := context.Background()
-	g := &gate{noise: k.cfg.Huddle.NoiseGate / 2, bargeIn: k.cfg.Huddle.BargeInGate / 2} // the Mac cancels its own echo
+	g := &gate{noise: k.cfg.Huddle.NoiseGate, bargeIn: k.cfg.Huddle.BargeInGate}
+	if aec {
+		g = &gate{noise: k.cfg.Huddle.NoiseGate / 2, bargeIn: k.cfg.Huddle.BargeInGate / 2}
+	}
 	for {
 		typ, b, err := c.Read(ctx)
 		if err != nil {
