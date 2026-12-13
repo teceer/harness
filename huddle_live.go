@@ -483,7 +483,16 @@ func (m *huddleManager) tools(h *huddle) []liveTool {
 
 func (m *huddleManager) systemPrompt(h *huddle) string {
 	var b strings.Builder
-	if h.Origin == originAgent {
+	if h.Origin == originAgent && h.Caller == klaudiaCaller {
+		fmt.Fprintf(&b, "Jesteś Klaudią, głosową asystentką użytkownika. Zwykle rozmawiasz przy biurku, teraz dzwonisz na telefon w sprawie: %s. Pytania, na które nie znasz odpowiedzi, przekazujesz przez ask_agent orkiestratorowi (sesji Claude, która działa na komputerze użytkownika); jego odpowiedź przychodzi jako [AGENT].\n\n", h.Topic)
+		b.WriteString("Briefing:\n" + h.Brief + "\n")
+		if len(h.Questions) > 0 {
+			b.WriteString("\nPytania do omówienia (po kolei):\n")
+			for _, q := range h.Questions {
+				b.WriteString("- " + q + "\n")
+			}
+		}
+	} else if h.Origin == originAgent {
 		fmt.Fprintf(&b, "Jesteś głosem agenta programistycznego (Claude Code), który pracuje w sesji „%s”. Agent zadzwonił do użytkownika w sprawie: %s.\n\n", h.Caller, h.Topic)
 		b.WriteString("Briefing od agenta:\n" + h.Brief + "\n")
 		if len(h.Questions) > 0 {

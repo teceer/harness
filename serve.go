@@ -58,6 +58,10 @@ func cmdServe(args []string) error {
 		}
 		srv := &webServer{cfg: cfg, st: st, token: token, hub: newRemoteHub(cfg), huddles: newHuddleManager(cfg, st), klaudia: newKlaudiaManager(cfg, st)}
 		srv.hub.start(context.Background())
+		srv.klaudia.huddles = srv.huddles
+		srv.klaudia.pushFn = func(title, body string) error {
+			return srv.deliverPush(store.Session{}, title, body, "")
+		}
 		mux := http.NewServeMux()
 		srv.routes(mux)
 
@@ -81,6 +85,7 @@ func cmdServe(args []string) error {
 
 		if !*noNotify {
 			go srv.watch()
+			go srv.klaudia.runReminders(context.Background())
 		}
 		stop := make(chan os.Signal, 1)
 		signal.Notify(stop, syscall.SIGINT, syscall.SIGTERM)
@@ -768,6 +773,9 @@ func (s *webServer) watch() {
 			was[x.ID] = x.Status
 			if first || !known || prev == x.Status {
 				continue
+			}
+			if s.klaudia != nil {
+				s.klaudia.sessionEvent(x, prev)
 			}
 			switch {
 			case x.Status == store.Waiting:

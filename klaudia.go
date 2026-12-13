@@ -54,13 +54,23 @@ type klaudiaManager struct {
 	asks      int
 	lines     []huddleLine
 	// subscribers of /api/klaudia/events (the Mac client): wake, show
-	subs map[chan map[string]any]struct{}
+	subs    map[chan map[string]any]struct{}
+	notices sessionNotices // session events waiting to be said together
+
+	rem     *reminders
+	huddles *huddleManager // calls to the phone; nil outside serve
+	// pushFn sends a notification to the phone (nil: no push);
+	// presenceFn reads the presence sensor (tests replace both).
+	pushFn     func(title, body string) error
+	presenceFn func(entity string) (bool, error)
 }
 
 func newKlaudiaManager(cfg *config.Config, st *store.Store) *klaudiaManager {
 	k := &klaudiaManager{cfg: cfg, st: st, subs: map[chan map[string]any]struct{}{}}
 	k.ha = newHAClient(cfg.Klaudia)
 	k.jr = openJournal(filepath.Join(cfg.Home, "klaudia-journal.jsonl"))
+	k.rem = openReminders(filepath.Join(cfg.Home, "klaudia-reminders.json"))
+	k.presenceFn = k.ha.isOn
 	hc := cfg.Huddle
 	hc.Voice = cfg.Klaudia.Voice
 	k.dial = func(ctx context.Context, system string, tools []liveTool, handle string) (liveConn, error) {
@@ -79,6 +89,8 @@ func (s *webServer) klaudiaRoutes(mux *http.ServeMux) {
 	mux.Handle("POST /api/klaudia/say", s.auth(s.klaudiaSay))
 	mux.Handle("POST /api/klaudia/show", s.auth(s.klaudiaShow))
 	mux.Handle("GET /api/klaudia/journal", s.auth(s.klaudiaJournal))
+	mux.Handle("POST /api/klaudia/call", s.auth(s.klaudiaCall))
+	mux.Handle("GET /api/klaudia/reminders", s.auth(s.klaudiaReminders))
 }
 
 func (s *webServer) klaudiaLive(w http.ResponseWriter, r *http.Request) {
@@ -132,19 +144,50 @@ func (s *webServer) klaudiaEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // klaudiaSay lets the orchestrator (or any agent) speak through Klaudia;
-// when she is asleep the client is woken.
+// when she is asleep the client is woken, and when the user is away the
+// message goes to the phone (a call when urgent).
 func (s *webServer) klaudiaSay(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Text string `json:"text"`
-		From string `json:"from"`
+		Text   string `json:"text"`
+		From   string `json:"from"`
+		Urgent bool   `json:"urgent"`
 	}
 	if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&body) != nil || strings.TrimSpace(body.Text) == "" {
 		jsonError(w, http.StatusBadRequest, "text required")
 		return
 	}
 	from := strings.ToUpper(cmp(strings.TrimSpace(body.From), "orkiestrator"))
-	s.klaudia.deliver(fmt.Sprintf("[%s] %s", from, trim(body.Text, 3000)))
+	s.klaudia.notify(fmt.Sprintf("[%s] %s", from, trim(body.Text, 3000)), body.Urgent)
 	writeJSON(w, map[string]string{"ok": "1"})
+}
+
+// klaudiaCall rings the phone as Klaudia (bin/klaudia call): quiet hours
+// and the hourly limit apply unless callbackOf names a call in which the
+// user asked to be called back.
+func (s *webServer) klaudiaCall(w http.ResponseWriter, r *http.Request) {
+	var req huddleRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+		jsonError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	h, err := s.klaudia.call(req)
+	if err != nil {
+		var he *httpErr
+		if errors.As(err, &he) {
+			jsonError(w, he.code, he.msg)
+		} else {
+			jsonError(w, http.StatusServiceUnavailable, err.Error())
+		}
+		return
+	}
+	s.logAction(r, "klaudia: call %s: %s", short(h.ID), h.Topic)
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	json.NewEncoder(w).Encode(h.view())
+}
+
+func (s *webServer) klaudiaReminders(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.klaudia.rem.list())
 }
 
 func (s *webServer) klaudiaShow(w http.ResponseWriter, r *http.Request) {
@@ -487,7 +530,12 @@ func (k *klaudiaManager) tools() []liveTool {
 			}, "required": []string{"service", "entity_id"}}},
 		{Name: "show", Description: "Pokaż kartę na ekranie OLED nad biurkiem: gdy odpowiedź ma liczby, listę albo coś, co lepiej zobaczyć niż usłyszeć. Mów wtedy krócej.",
 			Parameters: stringParams(true, map[string]string{"title": "Tytuł karty, krótko.", "lines": "Wiersze karty rozdzielone znakiem nowej linii; w wierszu „etykieta | wartość” daje dwie kolumny."})},
-		{Name: "undo", Description: "Cofnij ostatnie akcje Klaudii (zmiany w domu, nowe i zarchiwizowane sesje). Wiadomości wysłanych do sesji nie da się cofnąć.",
+		{Name: "call_phone", Description: "Zadzwoń teraz na telefon użytkownika (połączenie głosowe w aplikacji Harness, rozmawiasz w nim ty). Tylko gdy użytkownik wprost o to prosi, np. wychodzi od biurka i chce dokończyć rozmowę przez telefon. Przy biurku nigdy nie dzwoń, tylko mów. Na telefon później użyj remind ze sposobem „telefon”. Cisza nocna i limit połączeń na godzinę obowiązują.",
+			Parameters: stringParams(true, map[string]string{"brief": "Wszystko, co trzeba wiedzieć w rozmowie: sprawa, stan, kontekst z tej rozmowy.", "topic": "Temat połączenia, kilka słów.", "questions": "Opcjonalnie: pytania do omówienia, każde w osobnej linii."})},
+		{Name: "remind", Description: "Ustaw przypomnienie na konkretny czas. Sposób: „głos” (domyślnie: powiesz to przy biurku, a gdy użytkownika nie ma, pójdzie powiadomienie na telefon), „telefon” (zadzwonisz; tylko gdy użytkownik prosi o telefon albo sprawa jest pilna i nie może przegapić) albo „push” (samo powiadomienie na telefonie). Cofnięcie (undo) usuwa przypomnienie.",
+			Parameters: stringParams(true, map[string]string{"when": "Kiedy, np. „za 20 minut”, „za pół godziny”, „18:30”, „jutro 9:00”, „2026-12-14 09:00”.", "text": "Treść przypomnienia, tak jak ma ją usłyszeć użytkownik.", "via": "Opcjonalnie: głos, telefon albo push."})},
+		{Name: "reminders", Description: "Lista ustawionych przypomnień (pokazuje ją też na ekranie)."},
+		{Name: "undo", Description: "Cofnij ostatnie akcje Klaudii (zmiany w domu, nowe i zarchiwizowane sesje, przypomnienia). Wiadomości wysłanych do sesji i połączeń nie da się cofnąć.",
 			Parameters: stringParams(false, map[string]string{"count": "Ile ostatnich akcji cofnąć, domyślnie 1."})},
 		{Name: "sleep", Description: "Zakończ rozmowę i schowaj się, gdy użytkownik dziękuje, żegna się albo mówi, że to wszystko. Nic po tym nie mów."},
 	}
@@ -557,6 +605,22 @@ func (k *klaudiaManager) callTool(ctx context.Context, name string, args map[str
 		go k.delegate(task, n)
 		k.jr.add("delegate", trim(task, 200), undoStep{Kind: "none"})
 		return "Przekazane orkiestratorowi. Powiedz jednym zdaniem, że się tym zajmuje. Wynik przyjdzie jako [ORKIESTRATOR], może po kilku minutach; nie zapełniaj ciszy."
+	case "call_phone":
+		var qs []string
+		for _, q := range strings.Split(args["questions"], "\n") {
+			if q = strings.TrimSpace(q); q != "" {
+				qs = append(qs, q)
+			}
+		}
+		h, err := k.call(huddleRequest{Brief: args["brief"], Topic: args["topic"], Questions: qs})
+		if err != nil {
+			return "Nie dzwonię: " + err.Error()
+		}
+		return "Telefon dzwoni (" + h.Topic + "). Powiedz jednym zdaniem, że dzwonisz, i wywołaj sleep."
+	case "remind":
+		return k.toolRemind(args["when"], args["text"], args["via"])
+	case "reminders":
+		return k.toolReminders()
 	case "home_find":
 		return k.ha.find(args["query"])
 	case "home_do":
@@ -890,9 +954,15 @@ func (k *klaudiaManager) orchestrator() (store.Session, error) {
 }
 
 func (k *klaudiaManager) delegate(task string, n int) {
+	k.ask(task, n, func(reply string) { k.notify("[ORKIESTRATOR] "+reply, false) })
+}
+
+// ask gives the orchestrator a task and hands its first finished answer to
+// reply (or why there is none).
+func (k *klaudiaManager) ask(task string, n int, reply func(string)) {
 	orch, err := k.orchestrator()
 	if err != nil {
-		k.deliver("[ORKIESTRATOR] Nie mogę uruchomić orkiestratora: " + err.Error())
+		reply("Nie mogę uruchomić orkiestratora: " + err.Error())
 		return
 	}
 	marker := fmt.Sprintf("[klaudia %d]", n)
@@ -900,7 +970,7 @@ func (k *klaudiaManager) delegate(task string, n int) {
 		" Gdy skończysz, masz pytanie albo zadanie potrwa dłużej niż 2 minuty (wtedy najpierw krótko, ile), odpowiedz zwykłą wiadomością tutaj:" +
 		" krótko, kilkoma zdaniami, bez kodu, tabel i list, bo Klaudia przeczyta ją na głos."
 	if err := tmux.SendText(orch.TmuxPane, oneLine(msg)); err != nil {
-		k.deliver("[ORKIESTRATOR] Nie mogę przekazać zadania: " + err.Error())
+		reply("Nie mogę przekazać zadania: " + err.Error())
 		return
 	}
 	// The orchestrator may answer more than once (a heads-up, then the
@@ -935,7 +1005,7 @@ func (k *klaudiaManager) delegate(task string, n int) {
 			}
 		}
 		if se.Status != store.Working && len(replies) > seen {
-			k.deliver("[ORKIESTRATOR] " + trim(replies[len(replies)-1], 3000))
+			reply(trim(replies[len(replies)-1], 3000))
 			seen = len(replies)
 			return
 		}
@@ -985,6 +1055,8 @@ type undoStep struct {
 	Session string `json:"session,omitempty"`
 	Pane    string `json:"pane,omitempty"`
 	Scene   string `json:"scene,omitempty"`
+	// Reminder is the id of a reminder that undo takes away.
+	Reminder string `json:"reminder,omitempty"`
 }
 
 type journalEntry struct {
@@ -1003,10 +1075,13 @@ type journal struct {
 	mu      gosync.Mutex
 	entries []journalEntry
 	dirty   chan struct{}
+	done    chan struct{}
+	cmu     gosync.Mutex // guards closed and the send on dirty (save runs under mu too)
+	closed  bool
 }
 
 func openJournal(path string) *journal {
-	j := &journal{path: path, dirty: make(chan struct{}, 1)}
+	j := &journal{path: path, dirty: make(chan struct{}, 1), done: make(chan struct{})}
 	if b, err := os.ReadFile(path); err == nil {
 		for _, l := range strings.Split(string(b), "\n") {
 			var e journalEntry
@@ -1040,13 +1115,33 @@ func (j *journal) add(action, what string, undo undoStep) journalEntry {
 
 // save asks the writer to persist; many changes in a burst become one write.
 func (j *journal) save() {
+	j.cmu.Lock()
+	defer j.cmu.Unlock()
+	if j.closed {
+		return
+	}
 	select {
 	case j.dirty <- struct{}{}:
 	default:
 	}
 }
 
+// close writes what is pending and stops the writer; later changes stay
+// in memory only.
+func (j *journal) close() {
+	j.cmu.Lock()
+	if j.closed {
+		j.cmu.Unlock()
+		return
+	}
+	j.closed = true
+	close(j.dirty)
+	j.cmu.Unlock()
+	<-j.done
+}
+
 func (j *journal) writer() {
+	defer close(j.done)
 	for range j.dirty {
 		j.mu.Lock()
 		var b strings.Builder
@@ -1099,7 +1194,7 @@ func (k *klaudiaManager) undo(n int) string {
 	}
 	todo := k.jr.takeUndoable(n)
 	if len(todo) == 0 {
-		return "Nie ma nic do cofnięcia (wiadomości do sesji i zadań orkiestratora nie da się cofnąć)."
+		return "Nie ma nic do cofnięcia (wiadomości do sesji, zadań orkiestratora i połączeń nie da się cofnąć)."
 	}
 	var done, failed []string
 	for _, e := range todo {
@@ -1135,6 +1230,11 @@ func (k *klaudiaManager) revert(u undoStep) error {
 			return err
 		}
 		return archive(k.st, se, true)
+	case "reminder":
+		if !k.rem.remove(u.Reminder) {
+			return errors.New("przypomnienie już minęło")
+		}
+		return nil
 	case "resume":
 		se, err := k.st.Find(u.Session)
 		if err != nil {
@@ -1166,6 +1266,9 @@ Zasady:
 - Po zleceniu orkiestratorowi powiedz jednym zdaniem, że się tym zajmuje, i rozmawiaj dalej albo milcz. Gdy przyjdzie [ORKIESTRATOR] albo [AGENT], przekaż to własnymi słowami, krótko.
 - Gdy użytkownik dziękuje, żegna się albo mówi „to wszystko”, „dzięki”, „schowaj się”, od razu wywołaj sleep i nic więcej nie mów.
 - Przerwania krótkim dźwiękiem albo rozmową w tle ignoruj: dokończ myśl jednym zdaniem.
-- Wiadomości zaczynające się od [SYSTEM], [ORKIESTRATOR] albo [AGENT] nie pochodzą od użytkownika.
+- Sama odzywasz się, gdy sesja agenta skończy pracę albo czeka na użytkownika ([AGENT]): powiedz jednym zdaniem, która sesja i co, bez szczegółów, chyba że użytkownik dopyta.
+- Telefon a głos: przy biurku zawsze mówisz, nie dzwonisz. call_phone tylko wtedy, gdy użytkownik wprost prosi o telefon (np. wychodzi i chce dokończyć rozmowę przez telefon); potem wywołaj sleep. „Przypomnij mi…” to remind: domyślnie głosem, „zadzwoń do mnie o…” to remind ze sposobem „telefon”. Gdy użytkownika nie ma przy biurku, wiadomości same idą na telefon, więc sama nie dzwonisz w ich sprawie.
+- [TELEFON] to wynik twojej rozmowy telefonicznej z użytkownikiem: ustalenia przekaż orkiestratorowi przez delegate, jeśli wymagają działania, i powiedz krótko, co ustalono. [PRZYPOMNIENIE] powiedz wprost.
+- Wiadomości zaczynające się od [SYSTEM], [ORKIESTRATOR], [AGENT], [TELEFON] albo [PRZYPOMNIENIE] nie pochodzą od użytkownika.
 `
 }

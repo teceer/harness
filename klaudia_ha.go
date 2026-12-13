@@ -174,3 +174,24 @@ func (h *haClient) snapshot(ids []string) (string, error) {
 	}
 	return "scene." + id, nil
 }
+
+// isOn reads a presence-like entity: on, home, detected, occupied and true
+// mean the user is there.
+func (h *haClient) isOn(entity string) (bool, error) {
+	states, err := h.allStates()
+	if err != nil {
+		return false, err
+	}
+	for _, s := range states {
+		if s.EntityID == entity {
+			switch strings.ToLower(s.State) {
+			case "on", "home", "detected", "occupied", "true", "present":
+				return true, nil
+			case "unavailable", "unknown":
+				return false, fmt.Errorf("%s is %s", entity, s.State)
+			}
+			return false, nil
+		}
+	}
+	return false, fmt.Errorf("no entity %s", entity)
+}

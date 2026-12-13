@@ -204,6 +204,8 @@ type huddleRequest struct {
 	// CallbackOf is the huddle in which the user asked to be called back:
 	// that call is allowed in quiet hours and above the hourly limit.
 	CallbackOf string `json:"callbackOf,omitempty"`
+	// Caller names who rings when no session does (Klaudia calls as herself).
+	Caller string `json:"caller,omitempty"`
 }
 
 // httpErr carries a status for the handler.
@@ -237,7 +239,7 @@ func (m *huddleManager) start(req huddleRequest) (*huddle, error) {
 		h.Caller = label(se)
 	}
 	if h.Caller == "" {
-		h.Caller = "Agent"
+		h.Caller = cmp(trim(strings.TrimSpace(req.Caller), 60), "Agent")
 	}
 	if origin == originUser {
 		if se.ID == "" {
@@ -599,7 +601,17 @@ func (s *webServer) huddleNext(w http.ResponseWriter, r *http.Request) {
 	if wait <= 0 || wait > 120 {
 		wait = 50
 	}
-	timer := time.NewTimer(time.Duration(wait) * time.Second)
+	if ev, ok := h.next(r.Context(), time.Duration(wait)*time.Second); ok {
+		writeJSON(w, ev)
+	} else if r.Context().Err() == nil {
+		writeJSON(w, ev)
+	}
+}
+
+// next takes the next event for the calling agent, waiting up to wait; on
+// timeout it returns a "pending" event and false.
+func (h *huddle) next(ctx context.Context, wait time.Duration) (agentEvent, bool) {
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	for {
 		h.mu.Lock()
@@ -607,24 +619,21 @@ func (s *webServer) huddleNext(w http.ResponseWriter, r *http.Request) {
 			ev := h.events[0]
 			h.events = h.events[1:]
 			h.mu.Unlock()
-			writeJSON(w, ev)
-			return
+			return ev, true
 		}
 		if h.final != nil && h.final.Type == "ended" {
 			ev := *h.final
 			h.mu.Unlock()
-			writeJSON(w, ev)
-			return
+			return ev, true
 		}
 		sig, status := h.sig, h.status
 		h.mu.Unlock()
 		select {
 		case <-sig:
 		case <-timer.C:
-			writeJSON(w, agentEvent{Type: "pending", Status: status})
-			return
-		case <-r.Context().Done():
-			return
+			return agentEvent{Type: "pending", Status: status}, false
+		case <-ctx.Done():
+			return agentEvent{Type: "pending", Status: status}, false
 		}
 	}
 }
