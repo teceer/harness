@@ -98,6 +98,11 @@ type Huddle struct {
 	QuietHours  string `toml:"quiet_hours"`
 	MaxPerHour  int    `toml:"max_per_hour"`
 	RingSeconds int    `toml:"ring_seconds"`
+	// NoiseGate and BargeInGate are RMS levels (PCM16, 0-32767) below which
+	// phone audio reaches the voice as silence: always, and while the voice
+	// speaks (so echo, a cough or voices in the room do not interrupt it).
+	NoiseGate   int `toml:"noise_gate"`
+	BargeInGate int `toml:"barge_in_gate"`
 }
 
 const defaultConfig = `# harness configuration
@@ -137,6 +142,8 @@ roots = ["~/code"]
 # apns_team_id = "XXXXXXXXXX"
 # quiet_hours = "22:00-08:00"                     # agents do not call then
 # max_per_hour = 3
+# noise_gate = 250        # phone audio quieter than this (RMS) is silence
+# barge_in_gate = 900     # ...and quieter than this cannot interrupt the voice
 `
 
 // HarnessHome is where config, state and logs live (HARNESS_HOME overrides).
@@ -221,6 +228,12 @@ func Load(create bool) (*Config, error) {
 	}
 	if h.MaxPerHour == 0 {
 		h.MaxPerHour = 3
+	}
+	if h.NoiseGate <= 0 {
+		h.NoiseGate = 250
+	}
+	if h.BargeInGate <= 0 {
+		h.BargeInGate = 900
 	}
 	if h.RingSeconds <= 0 {
 		h.RingSeconds = 45

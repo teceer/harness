@@ -428,10 +428,85 @@ func TestSystemPromptKeepsPolishAndDelegates(t *testing.T) {
 	m := &huddleManager{}
 	for _, origin := range []string{originAgent, originUser} {
 		p := m.systemPrompt(&huddle{Origin: origin, Caller: "s", Topic: "t"})
-		for _, want := range []string{"wyłącznie po polsku", "nie pytaj o zmianę języka", "nigdy nie mów, że agent czegoś nie może", "po wyraźnym potwierdzeniu", "nie zapisuj jej słów jako decyzji", "Obiecujesz tylko to, co przekazujesz dalej", "Potem czekaj na odpowiedź", "powtarza dokładnie to, co zapisałeś"} {
+		for _, want := range []string{"wyłącznie po polsku", "nie pytaj o zmianę języka", "nigdy nie mów, że agent czegoś nie może", "po wyraźnym potwierdzeniu", "nie zapisuj jej słów jako decyzji", "Obiecujesz tylko to, co przekazujesz dalej", "Nigdy nie zaczynaj od nowa powitania", "od razu wywołaj end_call", "call_back_later", "powtarza dokładnie to, co zapisałeś"} {
 			if !strings.Contains(p, want) {
 				t.Errorf("%s prompt lacks %q", origin, want)
 			}
 		}
+	}
+}
+
+func TestHuddleCallbackSkipsQuietHours(t *testing.T) {
+	srv, ts, _, _ := huddleServer(t)
+	var h map[string]any
+	apiJSON(t, ts, "POST", "/api/huddle", huddleRequest{SessionID: "sess-1"}, &h)
+	first := srv.huddles.get(h["id"].(string))
+	first.mu.Lock()
+	first.callback = "koszty depozytu"
+	first.pending = []string{"Ile kosztuje escrow?"}
+	first.mu.Unlock()
+	srv.huddles.finish(first, hEnded, "callback")
+
+	srv.cfg.Huddle.QuietHours = "00:00-23:59"
+	var e map[string]string
+	if code := apiJSON(t, ts, "POST", "/api/huddle", huddleRequest{Topic: "a", Brief: "b"}, &e); code != http.StatusTooManyRequests {
+		t.Fatalf("plain call in quiet hours = %d", code)
+	}
+	// The short id from the [huddle …] marker is enough.
+	if code := apiJSON(t, ts, "POST", "/api/huddle", huddleRequest{Topic: "a", Brief: "b", CallbackOf: short(first.ID)}, &e); code != http.StatusCreated {
+		t.Fatalf("callback in quiet hours = %d %v", code, e)
+	}
+	if got := callbackOrder(first.ID, "koszty", first.pending); !strings.Contains(got, "callback_of=\""+first.ID+"\"") || !strings.Contains(got, "escrow") {
+		t.Fatalf("callback order: %q", got)
+	}
+}
+
+func TestHuddleGetByPrefix(t *testing.T) {
+	m := &huddleManager{all: map[string]*huddle{
+		"71e0df9b-aaaa": {ID: "71e0df9b-aaaa"}, "71e0df9c-bbbb": {ID: "71e0df9c-bbbb"}, "12345678-x": {ID: "12345678-x"}}}
+	if h := m.get("71e0df9b"); h == nil || h.ID != "71e0df9b-aaaa" {
+		t.Fatalf("prefix: %v", h)
+	}
+	if m.get("71e0df9") != nil {
+		t.Fatal("a prefix shorter than 8 must not match")
+	}
+	m.all["71e0df9b-cccc"] = &huddle{ID: "71e0df9b-cccc"}
+	if m.get("71e0df9b") != nil {
+		t.Fatal("an ambiguous prefix must not match")
+	}
+}
+
+func TestGate(t *testing.T) {
+	frame := func(amp int16) []byte {
+		b := make([]byte, 640)
+		for i := 0; i < len(b); i += 2 {
+			v := amp
+			if i%4 == 0 {
+				v = -amp
+			}
+			b[i], b[i+1] = byte(uint16(v)), byte(uint16(v)>>8)
+		}
+		return b
+	}
+	g := &gate{noise: 250, bargeIn: 900}
+	now := time.Now()
+	if g.pass(frame(100), false, now) {
+		t.Fatal("hiss passed")
+	}
+	if !g.pass(frame(500), false, now) {
+		t.Fatal("speech blocked while the voice is quiet")
+	}
+	g = &gate{noise: 250, bargeIn: 900}
+	if g.pass(frame(500), true, now) {
+		t.Fatal("a quiet sound interrupted the voice")
+	}
+	if !g.pass(frame(2000), true, now) {
+		t.Fatal("loud speech could not interrupt")
+	}
+	if !g.pass(frame(100), true, now.Add(200*time.Millisecond)) {
+		t.Fatal("the gate closed in the middle of a word")
+	}
+	if g.pass(frame(100), true, now.Add(time.Second)) {
+		t.Fatal("the gate stayed open")
 	}
 }

@@ -60,6 +60,8 @@ type agentEvent struct {
 	Decisions      []string `json:"decisions,omitempty"`
 	Transcript     string   `json:"transcript,omitempty"`
 	TranscriptPath string   `json:"transcriptPath,omitempty"`
+	Callback       string   `json:"callback,omitempty"` // the user waits for a call back with this
+	Pending        []string `json:"pending,omitempty"`  // questions left unanswered
 }
 
 type huddle struct {
@@ -77,6 +79,9 @@ type huddle struct {
 	final     *agentEvent
 	sig       chan struct{} // closed and replaced when an event is queued
 	answers   chan string   // the agent's answers, said by the voice
+	callback  string        // the user hung up to be called back with this
+	pending   []string      // questions the agent has not answered yet
+	replied   int           // answers that came through the API (huddle_answer)
 	phone     *websocket.Conn
 	phoneGen  int
 	live      *liveState
@@ -196,6 +201,9 @@ type huddleRequest struct {
 	Brief     string   `json:"brief"`
 	Questions []string `json:"questions"`
 	Origin    string   `json:"origin"`
+	// CallbackOf is the huddle in which the user asked to be called back:
+	// that call is allowed in quiet hours and above the hourly limit.
+	CallbackOf string `json:"callbackOf,omitempty"`
 }
 
 // httpErr carries a status for the handler.
@@ -243,12 +251,13 @@ func (m *huddleManager) start(req huddleRequest) (*huddle, error) {
 		return nil, &httpErr{http.StatusBadRequest, "topic is required"}
 	}
 
+	callback := m.callbackAllowed(req.CallbackOf) // before m.mu: it takes it
 	m.mu.Lock()
 	if a := m.active; a != nil {
 		m.mu.Unlock()
 		return nil, &httpErr{http.StatusConflict, fmt.Sprintf("another huddle is %s (%s)", a.statusNow(), a.Caller)}
 	}
-	if origin == originAgent {
+	if origin == originAgent && !callback {
 		now := time.Now()
 		if inQuiet(m.cfg.Huddle.QuietHours, now) {
 			m.mu.Unlock()
@@ -295,10 +304,38 @@ func (h *huddle) statusNow() string {
 	return h.status
 }
 
+// get finds a huddle by id or by a unique prefix of at least 8 characters
+// (agents quote the short id from the [huddle 1a2b3c4d/1] marker).
 func (m *huddleManager) get(id string) *huddle {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return m.all[id]
+	if h := m.all[id]; h != nil || len(id) < 8 {
+		return h
+	}
+	var found *huddle
+	for k, h := range m.all {
+		if strings.HasPrefix(k, id) {
+			if found != nil {
+				return nil
+			}
+			found = h
+		}
+	}
+	return found
+}
+
+// callbackAllowed: the user asked in that huddle, recently, to be called back.
+func (m *huddleManager) callbackAllowed(id string) bool {
+	if id == "" {
+		return false
+	}
+	h := m.get(id)
+	if h == nil || time.Since(h.Created) > 12*time.Hour {
+		return false
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.callback != ""
 }
 
 // finish ends a huddle once: closes the phone and the voice, writes the
@@ -349,8 +386,11 @@ func (m *huddleManager) finish(h *huddle, status, reason string) {
 	if len(lines) > 0 {
 		path = m.writeTranscript(h, status, lines, decisions)
 	}
+	h.mu.Lock()
+	cb, open := h.callback, append([]string(nil), h.pending...)
+	h.mu.Unlock()
 	ev := agentEvent{Type: "ended", Status: status, Reason: reason, Decisions: decisions,
-		Transcript: renderLines(lines), TranscriptPath: path}
+		Transcript: renderLines(lines), TranscriptPath: path, Callback: cb, Pending: open}
 	h.mu.Lock()
 	h.final = &ev
 	h.events = append(h.events, ev)
@@ -360,10 +400,27 @@ func (m *huddleManager) finish(h *huddle, status, reason string) {
 	close(h.done)
 	log.Printf("huddle %s: %s (%s), %d lines, %d decisions", short(h.ID), status, reason, len(lines), len(decisions))
 
-	if h.Origin == originUser && len(decisions) > 0 {
-		m.tellSession(h, "[huddle] Ustalenia z rozmowy głosowej z użytkownikiem: "+numbered(decisions)+
-			". Pełny transkrypt: "+path+". Kontynuuj zgodnie z ustaleniami.")
+	callback, pending := cb, open
+	if h.Origin == originUser && (len(decisions) > 0 || callback != "") {
+		msg := "[huddle] "
+		if len(decisions) > 0 {
+			msg += "Ustalenia z rozmowy głosowej z użytkownikiem: " + numbered(decisions) + ". "
+		}
+		if callback != "" {
+			msg += callbackOrder(h.ID, callback, pending)
+		}
+		m.tellSession(h, msg+"Pełny transkrypt: "+path+". Kontynuuj zgodnie z ustaleniami.")
 	}
+}
+
+// callbackOrder tells the agent to call the user back once it has the answer.
+func callbackOrder(id, what string, pending []string) string {
+	s := "Użytkownik rozłączył się i czeka na telefon zwrotny: " + oneLine(what) + ". "
+	if len(pending) > 0 {
+		s += "Otwarte pytania z rozmowy: " + numbered(pending) + ". "
+	}
+	return s + "Gdy wynik będzie gotowy, zadzwoń przez huddle_call z callback_of=\"" + id +
+		"\" (cisza nocna i limit połączeń wtedy nie obowiązują) i daj wynik w briefie. "
 }
 
 func numbered(items []string) string {
@@ -590,6 +647,9 @@ func (s *webServer) huddleAnswer(w http.ResponseWriter, r *http.Request) {
 	}
 	select {
 	case h.answers <- body.Text:
+		h.mu.Lock()
+		h.replied++
+		h.mu.Unlock()
 		writeJSON(w, map[string]string{"ok": "1"})
 	default:
 		jsonError(w, http.StatusTooManyRequests, "answers queue is full")

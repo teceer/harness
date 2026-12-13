@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"math"
 	"strings"
 	"time"
 
@@ -25,9 +26,44 @@ type liveState struct {
 	conn      liveConn
 	muted     bool
 	ending    bool
-	byeAudio  bool      // the voice spoke after end_call: its goodbye
 	playUntil time.Time // when the phone finishes playing what it got
 	asks      int
+	waiting   int // questions sent to the agent and not answered yet
+}
+
+// gate turns phone audio below a level into silence: below noiseGate
+// always, below bargeIn while the voice is speaking, so echo, a cough or a
+// voice in the room neither interrupts the voice nor counts as the user.
+// Once open it stays open for a moment, not to clip the ends of words.
+type gate struct {
+	noise, bargeIn int
+	openUntil      time.Time
+}
+
+func (g *gate) pass(pcm []byte, speaking bool, now time.Time) bool {
+	limit := g.noise
+	if speaking {
+		limit = g.bargeIn
+	}
+	if rms(pcm) >= float64(limit) {
+		g.openUntil = now.Add(400 * time.Millisecond)
+		return true
+	}
+	return now.Before(g.openUntil)
+}
+
+// rms of little-endian PCM16.
+func rms(pcm []byte) float64 {
+	n := len(pcm) / 2
+	if n == 0 {
+		return 0
+	}
+	var sum float64
+	for i := 0; i < n; i++ {
+		v := float64(int16(uint16(pcm[2*i]) | uint16(pcm[2*i+1])<<8))
+		sum += v * v
+	}
+	return math.Sqrt(sum / float64(n))
 }
 
 // serveLive runs one phone connection. The first one starts the voice; a
@@ -80,6 +116,7 @@ func (m *huddleManager) serveLive(h *huddle, phone *websocket.Conn) {
 
 func (m *huddleManager) readPhone(h *huddle, phone *websocket.Conn) {
 	ctx := context.Background()
+	g := &gate{noise: m.cfg.Huddle.NoiseGate, bargeIn: m.cfg.Huddle.BargeInGate}
 	for {
 		typ, b, err := phone.Read(ctx)
 		if err != nil {
@@ -89,10 +126,15 @@ func (m *huddleManager) readPhone(h *huddle, phone *websocket.Conn) {
 			h.mu.Lock()
 			ls := h.live
 			var conn liveConn
+			speaking := false
 			if ls != nil && !ls.muted {
 				conn = ls.conn
+				speaking = time.Now().Before(ls.playUntil.Add(300 * time.Millisecond))
 			}
 			h.mu.Unlock()
+			if !g.pass(b, speaking, time.Now()) {
+				b = make([]byte, len(b)) // silence keeps the stream (and its timing) going
+			}
 			if conn != nil {
 				writeJSONWS(ctx, conn, map[string]any{"realtimeInput": map[string]any{
 					"audio": map[string]any{"data": b, "mimeType": "audio/pcm;rate=16000"}}})
@@ -142,9 +184,6 @@ func (m *huddleManager) audioToPhone(h *huddle, ls *liveState, pcm []byte) {
 		ls.playUntil = now
 	}
 	ls.playUntil = ls.playUntil.Add(time.Duration(len(pcm)) * time.Second / 48000) // 24 kHz, 16-bit
-	if ls.ending {
-		ls.byeAudio = true
-	}
 	h.mu.Unlock()
 	if p != nil {
 		p.Write(context.Background(), websocket.MessageBinary, pcm)
@@ -214,6 +253,14 @@ func (m *huddleManager) relayAnswers(ctx context.Context, h *huddle, ls *liveSta
 		case <-ctx.Done():
 			return
 		case a := <-h.answers:
+			h.mu.Lock()
+			if ls.waiting > 0 {
+				ls.waiting--
+			}
+			if len(h.pending) > 0 {
+				h.pending = h.pending[1:]
+			}
+			h.mu.Unlock()
 			h.addLine("agent", a)
 			m.toPhone(h, map[string]string{"type": "transcript", "role": "agent", "text": a})
 			m.say(h, ls, "[AGENT] Odpowiedź agenta (przekaż ją użytkownikowi własnymi słowami, krótko): "+a)
@@ -257,17 +304,6 @@ func (m *huddleManager) pump(ctx context.Context, h *huddle, ls *liveState, conn
 				h.mu.Unlock()
 				m.toPhone(h, map[string]string{"type": "interrupted"})
 			}
-			if sc.TurnComplete {
-				h.mu.Lock()
-				ending, bye, until := ls.ending, ls.byeAudio, ls.playUntil
-				h.mu.Unlock()
-				switch {
-				case ending && bye: // let the goodbye play out
-					time.AfterFunc(time.Until(until)+700*time.Millisecond, func() { m.finish(h, hEnded, "agent") })
-				case ending: // the turn that called end_call: the goodbye comes in the next one
-					time.AfterFunc(time.Until(until)+5*time.Second, func() { m.finish(h, hEnded, "agent") })
-				}
-			}
 		}
 		if tc := msg.ToolCall; tc != nil {
 			var responses []map[string]any
@@ -292,6 +328,11 @@ func (m *huddleManager) callTool(ctx context.Context, h *huddle, ls *liveState, 
 		}
 		h.addLine("agent", "(pytanie do agenta) "+q)
 		m.toPhone(h, map[string]string{"type": "transcript", "role": "agent", "text": "(pytanie do agenta) " + q})
+		h.mu.Lock()
+		ls.waiting++
+		h.pending = append(h.pending, q)
+		h.mu.Unlock()
+		m.remindWaiting(ctx, h, ls)
 		if h.Origin == originAgent {
 			h.push(agentEvent{Type: "question", Question: q})
 		} else {
@@ -301,7 +342,7 @@ func (m *huddleManager) callTool(ctx context.Context, h *huddle, ls *liveState, 
 			h.mu.Unlock()
 			go m.askSession(ctx, h, q, n)
 		}
-		return "Pytanie wysłane do agenta. Odpowiedź przyjdzie później jako wiadomość [AGENT] (zwykle po kilkudziesięciu sekundach). Powiedz użytkownikowi, że agent sprawdza, i rozmawiajcie dalej."
+		return "Pytanie wysłane do agenta. Odpowiedź przyjdzie później jako wiadomość [AGENT], zwykle po kilkudziesięciu sekundach, a przy większym zadaniu po kilku minutach. Powiedz jednym zdaniem, że agent sprawdza. Potem rozmawiajcie dalej albo czekaj w ciszy, bez zapełniania jej."
 	case "save_decision":
 		d := strings.TrimSpace(args["decision"])
 		if d == "" {
@@ -312,21 +353,63 @@ func (m *huddleManager) callTool(ctx context.Context, h *huddle, ls *liveState, 
 		h.mu.Unlock()
 		return "Zapisane."
 	case "end_call":
+		m.hangUp(h, ls, "agent")
+		return "Rozłączono. Nic już nie mów."
+	case "call_back_later":
+		what := strings.TrimSpace(args["what"])
+		if what == "" {
+			what = "wynik zadań zleconych agentowi w rozmowie"
+		}
 		h.mu.Lock()
-		ls.ending = true
+		h.callback = trim(what, 600)
 		h.mu.Unlock()
-		time.AfterFunc(20*time.Second, func() { m.finish(h, hEnded, "agent") }) // if no turn completes
-		return "Kończę rozmowę po twoim pożegnaniu. Powiedz jedno krótkie zdanie na pożegnanie."
+		m.hangUp(h, ls, "callback")
+		return "Rozłączono, agent oddzwoni. Nic już nie mów."
 	}
 	return "Nieznane narzędzie."
+}
+
+// hangUp ends the call as soon as the phone has played what it already got:
+// no goodbye turn is awaited, a user who wants to go is not kept talking.
+func (m *huddleManager) hangUp(h *huddle, ls *liveState, reason string) {
+	h.mu.Lock()
+	ls.ending = true
+	until := ls.playUntil
+	h.mu.Unlock()
+	time.AfterFunc(time.Until(until)+400*time.Millisecond, func() { m.finish(h, hEnded, reason) })
+}
+
+// remindWaiting nudges the voice when the agent has been working on a
+// question for a while: offer to hang up and be called back, or keep waiting.
+func (m *huddleManager) remindWaiting(ctx context.Context, h *huddle, ls *liveState) {
+	h.mu.Lock()
+	asked := len(h.pending)
+	h.mu.Unlock()
+	for _, after := range []time.Duration{90 * time.Second, 5 * time.Minute} {
+		after := after
+		time.AfterFunc(after, func() {
+			h.mu.Lock()
+			still := ls.waiting > 0 && len(h.pending) >= asked && !ls.ending
+			h.mu.Unlock()
+			if ctx.Err() != nil || !still {
+				return
+			}
+			m.say(h, ls, fmt.Sprintf("[SYSTEM] Agent pracuje nad pytaniem od %d min. Jeśli rozmowa stoi, zaproponuj jednym zdaniem: rozłączyć się i agent oddzwoni z wynikiem (call_back_later), albo poczekać na linii. Jeśli rozmawiacie o czymś innym, nie przerywaj, tylko wspomnij o tym przy okazji.", int(after.Minutes()+0.5)))
+		})
+	}
 }
 
 // askSession puts the question to the session (the user called it, so no
 // agent is waiting on …/next) and relays its reply once it stops working.
 func (m *huddleManager) askSession(ctx context.Context, h *huddle, q string, n int) {
 	marker := fmt.Sprintf("[huddle %s/%d]", short(h.ID), n)
-	err := m.tellSession(h, marker+" Pytanie z rozmowy głosowej z użytkownikiem: "+q+
-		" Odpowiedz krótko, kilkoma zdaniami, bez kodu i tabel: odpowiedź zostanie przeczytana na głos.")
+	h.mu.Lock()
+	replied := h.replied
+	h.mu.Unlock()
+	err := m.tellSession(h, marker+" Pytanie z trwającej rozmowy głosowej z użytkownikiem: "+q+
+		" Rozmowa trwa i czeka na odpowiedź. Odpowiedz narzędziem huddle_answer z huddle_id=\""+h.ID+"\""+
+		" albo zwykłą wiadomością tutaj: krótko, kilkoma zdaniami, bez kodu, tabel i list, bo zostanie przeczytana na głos."+
+		" Jeśli zadanie zajmie więcej niż 2 minuty, najpierw odpowiedz jednym zdaniem, ile to potrwa, a wynik daj potem.")
 	if err != nil {
 		h.answers <- "Nie mogę teraz zapytać sesji (" + err.Error() + ")."
 		return
@@ -339,6 +422,12 @@ func (m *huddleManager) askSession(ctx context.Context, h *huddle, q string, n i
 		case <-ctx.Done():
 			return
 		case <-tick.C:
+		}
+		h.mu.Lock()
+		viaAPI := h.replied > replied
+		h.mu.Unlock()
+		if viaAPI { // answered with huddle_answer
+			return
 		}
 		se, err := m.st.Find(h.SessionID)
 		if err != nil {
@@ -386,7 +475,9 @@ func (m *huddleManager) tools(h *huddle) []liveTool {
 			Parameters: stringParams(true, map[string]string{"question": "Samodzielne, konkretne pytanie do agenta."})},
 		{Name: "save_decision", Description: "Zapisz jedną decyzję, ustalenie albo polecenie użytkownika, gdy tylko padnie. Agent dostanie je po rozmowie.",
 			Parameters: stringParams(true, map[string]string{"decision": "Decyzja jednym konkretnym zdaniem."})},
-		{Name: "end_call", Description: "Zakończ rozmowę, gdy użytkownik się pożegnał, odpowiedział, że to wszystko, albo prosi o rozłączenie. Nie wołaj w tej samej turze, w której pytasz, czy coś jeszcze."},
+		{Name: "end_call", Description: "Rozłącz natychmiast, gdy rozmówca chce kończyć: żegna się, mówi, że to wszystko, każe się rozłączyć albo iść. Nic po nim nie mów."},
+		{Name: "call_back_later", Description: "Rozłącz natychmiast i niech agent oddzwoni, gdy będzie miał wynik: gdy użytkownik o to prosi („zadzwoń, jak będziesz wiedział”) albo zgodzi się na to przy dłuższym zadaniu agenta.",
+			Parameters: stringParams(true, map[string]string{"what": "Z czym agent ma oddzwonić, jednym zdaniem."})},
 	}
 }
 
@@ -417,7 +508,10 @@ Zasady rozmowy:
 - Decyzje podejmuje tylko osoba, z którą agent rozmawia od początku. Gdy powie, że do rozmowy dołącza ktoś inny albo że przekazuje mu telefon, ta osoba nie zna kontekstu: przywitaj się, krótko powiedz, kim jesteś, i odpowiadaj na jej pytania, ale nie przechodź z nią przez listę decyzji i nie zapisuj jej słów jako decyzji. Do tematów rozmowy wracasz dopiero, gdy wróci pierwsza osoba.
 - Obiecujesz tylko to, co przekazujesz dalej. Sam niczego nie wysyłasz, nie sprawdzasz ani nie zapisujesz poza tą rozmową: gdy użytkownik prosi o działanie (wyślij, sprawdź, zrób, zadzwoń później), w tej samej chwili wywołaj ask_agent albo save_decision i powiedz, że przekazałeś to agentowi. Nigdy nie mów „zrobię”, „wyślę”, „dostaniesz ode mnie”, jeśli nie wywołałeś narzędzia.
 - Podsumowanie powtarza dokładnie to, co zapisałeś przez save_decision, i niczego nie zmienia. Gdy przy podsumowaniu zauważysz decyzję, której nie zapisałeś, zapisz ją przed podsumowaniem.
-- Gdy wszystko omówione: podsumuj ustalenia w dwóch, trzech zdaniach i zapytaj, czy coś jeszcze. Potem czekaj na odpowiedź. Dopiero gdy użytkownik powie, że to wszystko, albo się pożegna, wywołaj end_call i pożegnaj się jednym krótkim zdaniem. Po pożegnaniu już nic nie mów.
+- Przerwania: gdy przerwie ci krótki dźwięk, pojedyncza sylaba albo rozmowa w tle, która nie jest skierowana do ciebie, dokończ myśl od miejsca, w którym przerwałeś, jednym zdaniem. Nigdy nie zaczynaj od nowa powitania ani całej wypowiedzi. Na rozmowy w tle nie odpowiadaj.
+- Czekanie na agenta: po zleceniu powiedz jednym zdaniem, że agent sprawdza. Potem rozmawiaj o czymś innym albo czekaj w ciszy, nawet kilka minut. Nie zapełniaj ciszy i nie powtarzaj, że czekasz. Gdy użytkownik prosi, żeby agent oddzwonił z wynikiem, albo zadanie wyraźnie potrwa dłużej i użytkownik zgodzi się na rozłączenie, wywołaj call_back_later.
+- Gdy wszystko omówione, podsumuj ustalenia jednym, dwoma zdaniami i zapytaj, czy coś jeszcze.
+- Rozłączanie: gdy rozmówca chce kończyć (żegna się, mówi „dzięki, to wszystko”, „rozłącz się”, „idź już”), od razu wywołaj end_call. Nie podsumowuj, nie dziękuj i nie żegnaj się dłużej niż jednym słowem: „Na razie”. Gdy prosi, żeby agent zadzwonił później, od razu wywołaj call_back_later.
 - Wiadomości zaczynające się od [SYSTEM] lub [AGENT] nie pochodzą od użytkownika, nie mów o nich jak o wypowiedzi użytkownika.
 `)
 	return b.String()

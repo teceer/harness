@@ -119,6 +119,7 @@ var mcpTools = []map[string]any{
 				"brief": map[string]any{"type": "string", "description": "Everything the voice needs: context of the task, what is done, the options you see with your recommendation and why, constraints. Plain prose, Polish or English."},
 				"questions": map[string]any{"type": "array", "items": map[string]any{"type": "string"},
 					"description": "The questions to settle, in order."},
+				"callback_of": map[string]any{"type": "string", "description": "The huddle in which the user asked to be called back with a result: that call is allowed in quiet hours and above the hourly limit."},
 			},
 			"required": []string{"topic", "brief"},
 		},
@@ -193,11 +194,12 @@ func (s *mcpServer) callTool(name string, raw json.RawMessage, progress any) (st
 		Questions []string `json:"questions"`
 		HuddleID  string   `json:"huddle_id"`
 		Answer    string   `json:"answer"`
+		Callback  string   `json:"callback_of"`
 	}
 	json.Unmarshal(raw, &a)
 	switch name {
 	case "huddle_call":
-		req := huddleRequest{Topic: a.Topic, Brief: a.Brief, Questions: a.Questions, Origin: originAgent}
+		req := huddleRequest{Topic: a.Topic, Brief: a.Brief, Questions: a.Questions, Origin: originAgent, CallbackOf: a.Callback}
 		if req.Brief == "" {
 			req.Brief = a.Topic
 		}
@@ -217,6 +219,12 @@ func (s *mcpServer) callTool(name string, raw json.RawMessage, progress any) (st
 	case "huddle_answer":
 		if err := s.api("POST", "/api/huddle/"+a.HuddleID+"/answer", map[string]string{"text": a.Answer}, nil); err != nil {
 			return "", err
+		}
+		// The user called this session: nobody waits on …/next for its
+		// questions (they arrive as [huddle] messages), so do not block.
+		var v struct{ Origin string }
+		if s.api("GET", "/api/huddle/"+a.HuddleID, nil, &v) == nil && v.Origin == originUser {
+			return "Answer delivered: the voice reads it to the user. The call goes on; carry on with your work.", nil
 		}
 		return s.wait(a.HuddleID, progress)
 	case "huddle_end":
@@ -259,6 +267,13 @@ func renderEnded(id string, ev agentEvent) string {
 		return b.String()
 	}
 	fmt.Fprintf(&b, "Huddle %s ended (%s).\n\n", id, ev.Reason)
+	if ev.Callback != "" {
+		fmt.Fprintf(&b, "The user hung up to be called back: %s\n", ev.Callback)
+		for _, q := range ev.Pending {
+			b.WriteString("- open question: " + q + "\n")
+		}
+		fmt.Fprintf(&b, "Work on it, then call again with huddle_call(callback_of=%q) and the result in the brief.\n\n", id)
+	}
 	if len(ev.Decisions) > 0 {
 		b.WriteString("Decisions:\n")
 		for _, d := range ev.Decisions {
