@@ -369,3 +369,63 @@ max_per_hour = 3
 ```
 
 Transcripts are kept in `~/.harness/huddles/`.
+
+## Klaudia: the desk voice assistant
+
+Klaudia is a Gemini Live voice on the desk (a Mac client opens the
+microphone on a hotkey, `/api/klaudia/live`). She oversees the sessions,
+hands bigger work to an orchestrator session (`klaudia-orkiestrator`, in
+`[klaudia] dir`), drives Home Assistant and keeps a journal with undo.
+
+### Speaking up by herself
+
+- **Session events.** When a session finishes its turn or starts waiting
+  for you, Klaudia wakes and says so. Events within `announce_delay`
+  seconds (default 20) are said as one, a session's later event replaces
+  its earlier one, and the orchestrator's own session is left out. Not in
+  quiet hours (`[huddle] quiet_hours`), and not when you are away: the
+  phone gets a push for those from `harness serve` anyway.
+- **Messages** from the orchestrator or an agent (`POST /api/klaudia/say`,
+  `bin/klaudia say`), phone call results (`[TELEFON]`) and reminders.
+
+### Desk, push or call
+
+You are *at the desk* while the Mac client is connected, or, with
+`presence_entity` set, while that Home Assistant entity is `on`, `home`,
+`detected` or `occupied` (an unreadable sensor falls back to the client).
+
+| Where you are | Message | Urgent message (`"urgent": true`, `bin/klaudia say -u`) |
+|---|---|---|
+| Klaudia awake | said at once | said at once |
+| at the desk | Klaudia wakes and says it; unheard after `away_after` minutes (default 5): push | same, but unheard: a call |
+| away | push to the Harness app | a call; in quiet hours or over the limit: push |
+
+When no phone is registered the message waits for the next wake.
+
+### Calls and reminders
+
+- **`call_phone`** (voice tool), **`POST /api/klaudia/call`**
+  `{brief, topic, questions[], callbackOf}` and **`bin/klaudia call`** ring
+  the phone as Klaudia through the huddle manager: quiet hours, the hourly
+  limit and one call at a time apply, except for a call back. Questions you
+  ask in the call go to the orchestrator; when the call ends, its decisions
+  come back to Klaudia as `[TELEFON]`. If you hang up asking to be called
+  back, she rings again with the answer.
+- **`remind`** (`when`, `text`, `via`: voice, phone or push) keeps reminders
+  in `~/.harness/klaudia-reminders.json`, checked every 30 seconds.
+  `when` takes „za 20 minut”, „za pół godziny”, „18:30”, „jutro 9:00”,
+  `2026-12-14 09:00` or `1h30m`. `undo` takes a reminder back;
+  `GET /api/klaudia/reminders` lists them.
+
+When she calls and when she only speaks: at the desk she always speaks.
+She calls only when you ask for a call (now, or as a reminder „zadzwoń do
+mnie o…”) or when an urgent message cannot reach you at the desk.
+
+```toml
+[klaudia]
+ha_url = "http://homeassistant.local:8123"
+announce_agents = true                         # default
+announce_delay = 20                            # seconds
+presence_entity = "binary_sensor.desk_presence"  # optional
+away_after = 5                                 # minutes
+```
