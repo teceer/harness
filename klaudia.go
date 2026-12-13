@@ -35,6 +35,7 @@ import (
 const orchestratorName = "klaudia-orkiestrator"
 
 type klaudiaManager struct {
+	dnd bool // do not disturb (under mu)
 	cfg *config.Config
 	st  *store.Store
 	ha  *haClient
@@ -71,6 +72,7 @@ func newKlaudiaManager(cfg *config.Config, st *store.Store) *klaudiaManager {
 	k.jr = openJournal(filepath.Join(cfg.Home, "klaudia-journal.jsonl"))
 	k.rem = openReminders(filepath.Join(cfg.Home, "klaudia-reminders.json"))
 	k.presenceFn = k.ha.isOn
+	k.loadDND()
 	hc := cfg.Huddle
 	hc.Voice = cfg.Klaudia.Voice
 	k.dial = func(ctx context.Context, system string, tools []liveTool, handle string) (liveConn, error) {
@@ -88,6 +90,8 @@ func (s *webServer) klaudiaRoutes(mux *http.ServeMux) {
 	mux.Handle("GET /api/klaudia/events", s.auth(s.klaudiaEvents))
 	mux.Handle("POST /api/klaudia/say", s.auth(s.klaudiaSay))
 	mux.Handle("POST /api/klaudia/show", s.auth(s.klaudiaShow))
+	mux.Handle("GET /api/klaudia/dnd", s.auth(s.klaudiaDND))
+	mux.Handle("POST /api/klaudia/dnd", s.auth(s.klaudiaDND))
 	mux.Handle("GET /api/klaudia/journal", s.auth(s.klaudiaJournal))
 	mux.Handle("POST /api/klaudia/call", s.auth(s.klaudiaCall))
 	mux.Handle("GET /api/klaudia/reminders", s.auth(s.klaudiaReminders))
@@ -251,6 +255,9 @@ func (k *klaudiaManager) deliver(msg string) {
 	if conn != nil {
 		k.say(msg + " (Przekaż to użytkownikowi własnymi słowami, krótko.)")
 		return
+	}
+	if k.quiet() {
+		return // do not disturb: it waits for the next time she is woken by hand
 	}
 	k.broadcast(map[string]any{"type": "wake", "reason": trim(msg, 200)})
 }

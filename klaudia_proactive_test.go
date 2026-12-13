@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -338,5 +339,50 @@ func TestToolsDescribeWhenToCall(t *testing.T) {
 	}
 	if !strings.Contains(names["call_phone"], "Przy biurku nigdy nie dzwoń") || !strings.Contains(k.systemPrompt(), "przy biurku zawsze mówisz") {
 		t.Fatal("call vs voice rule missing")
+	}
+}
+
+func TestDoNotDisturbKeepsTheDeskQuiet(t *testing.T) {
+	_, ts, k, pl, _ := klaudiaServer(t)
+	k.cfg.Huddle.QuietHours = ""
+	events := atDesk(k)
+
+	post := func(body string) bool {
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/klaudia/dnd", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer secret-token")
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var got struct{ On bool }
+		json.NewDecoder(res.Body).Decode(&got)
+		return got.On
+	}
+	if !post(`{"on": true}`) {
+		t.Fatal("do not disturb not on")
+	}
+	// At the desk, but quiet: the message goes to the phone, nothing wakes the Mac.
+	k.notify("[ORKIESTRATOR] Raport gotowy.", false)
+	if p := pl.all(); len(p) != 1 {
+		t.Fatalf("pushes %q", p)
+	}
+	k.deliver("[TELEFON] Nie odebrałeś.")
+	for len(events) > 0 {
+		if e := <-events; e["type"] == "wake" {
+			t.Fatalf("woken in do not disturb: %v", e)
+		}
+	}
+	if q := k.queued(); len(q) != 1 {
+		t.Fatalf("queue %q", q)
+	}
+	// It survives a restart.
+	k2 := newKlaudiaManager(k.cfg, k.st)
+	t.Cleanup(k2.jr.close)
+	if !k2.quiet() {
+		t.Fatal("do not disturb lost on restart")
+	}
+	if post(`{"on": false}`) || k.quiet() {
+		t.Fatal("do not disturb not off")
 	}
 }
