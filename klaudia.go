@@ -528,8 +528,13 @@ func (k *klaudiaManager) tools() []liveTool {
 				"entity_id": map[string]string{"type": "STRING", "description": "Jedno lub kilka entity_id po przecinku."},
 				"data":      map[string]string{"type": "STRING", "description": "Opcjonalnie JSON z parametrami, np. {\"brightness_pct\": 30} albo {\"color_name\": \"red\"}."},
 			}, "required": []string{"service", "entity_id"}}},
-		{Name: "show", Description: "Pokaż kartę na ekranie OLED nad biurkiem: gdy odpowiedź ma liczby, listę albo coś, co lepiej zobaczyć niż usłyszeć. Mów wtedy krócej.",
-			Parameters: stringParams(true, map[string]string{"title": "Tytuł karty, krótko.", "lines": "Wiersze karty rozdzielone znakiem nowej linii; w wierszu „etykieta | wartość” daje dwie kolumny."})},
+		{Name: "show", Description: "Pokaż kartę na ekranie OLED nad biurkiem: gdy odpowiedź ma liczby, listę albo coś, co lepiej zobaczyć niż usłyszeć. Mów wtedy krócej. Wiersze, o których mówisz, podświetlą się same, gdy użyjesz ich słów.",
+			Parameters: map[string]any{"type": "OBJECT", "properties": map[string]any{
+				"title":  map[string]string{"type": "STRING", "description": "Tytuł karty, krótko."},
+				"lines":  map[string]string{"type": "STRING", "description": "Wiersze karty rozdzielone znakiem nowej linii. „etykieta | wartość” daje dwie kolumny, „etykieta | wartość | zmiana” dodaje zmianę, np. „Obrót | 42 180 zł | +12%”. W planie dnia wiersz zaczyna się od godziny: „10:00 Daily”."},
+				"kind":   map[string]string{"type": "STRING", "description": "Opcjonalnie rodzaj karty: stats (kilka dużych liczb), status (rzeczy i ich stan), timeline (plan z godzinami), note (tekst), list. Bez tego rodzaj zostanie rozpoznany z wierszy."},
+				"source": map[string]string{"type": "STRING", "description": "Opcjonalnie skąd są dane i jak świeże, np. „Home Assistant · na żywo”, „harness · przed chwilą”."},
+			}, "required": []string{"title", "lines"}}},
 		{Name: "call_phone", Description: "Zadzwoń teraz na telefon użytkownika (połączenie głosowe w aplikacji Harness, rozmawiasz w nim ty). Tylko gdy użytkownik wprost o to prosi, np. wychodzi od biurka i chce dokończyć rozmowę przez telefon. Przy biurku nigdy nie dzwoń, tylko mów. Na telefon później użyj remind ze sposobem „telefon”. Cisza nocna i limit połączeń na godzinę obowiązują.",
 			Parameters: stringParams(true, map[string]string{"brief": "Wszystko, co trzeba wiedzieć w rozmowie: sprawa, stan, kontekst z tej rozmowy.", "topic": "Temat połączenia, kilka słów.", "questions": "Opcjonalnie: pytania do omówienia, każde w osobnej linii."})},
 		{Name: "remind", Description: "Ustaw przypomnienie na konkretny czas. Sposób: „głos” (domyślnie: powiesz to przy biurku, a gdy użytkownika nie ma, pójdzie powiadomienie na telefon), „telefon” (zadzwonisz; tylko gdy użytkownik prosi o telefon albo sprawa jest pilna i nie może przegapić) albo „push” (samo powiadomienie na telefonie). Cofnięcie (undo) usuwa przypomnienie.",
@@ -626,7 +631,7 @@ func (k *klaudiaManager) callTool(ctx context.Context, name string, args map[str
 	case "home_do":
 		return k.homeDo(args["service"], args["entity_id"], args["data"])
 	case "show":
-		k.show(map[string]any{"title": args["title"], "lines": splitLines(args["lines"])})
+		k.show(map[string]any{"title": args["title"], "lines": splitLines(args["lines"]), "kind": args["kind"], "source": args["source"]})
 		return "Pokazane."
 	case "undo":
 		n := 1
