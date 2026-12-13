@@ -66,7 +66,7 @@ func (k *klaudiaManager) notify(msg string, urgent bool) {
 		k.deliver(msg)
 		return
 	}
-	if !k.present() {
+	if !k.present() || k.quiet() {
 		k.escalate(msg, urgent)
 		return
 	}
@@ -196,6 +196,8 @@ func (k *klaudiaManager) flushNotices() {
 	switch {
 	case inQuiet(k.cfg.Huddle.QuietHours, time.Now()):
 		log.Printf("klaudia: quiet hours, not announcing: %s", trim(msg, 200))
+	case !k.awake() && k.quiet():
+		log.Printf("klaudia: do not disturb, not announcing: %s", trim(msg, 200))
 	case !k.awake() && !k.present():
 		log.Printf("klaudia: user away, not announcing: %s", trim(msg, 200))
 	default:
