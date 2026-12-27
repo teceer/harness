@@ -160,6 +160,11 @@ type webServer struct {
 	// focusFn shows a session in the terminal (POST …/focus); tests inject
 	// one, nil means focusSession.
 	focusFn func(*config.Config, *store.Store, store.Session) error
+
+	promptMu  gosync.Mutex                      // guards prompts and serialises answers
+	prompts   map[string]promptMemo             // by session id, see answer.go
+	captureFn func(pane string) (string, error) // tests; nil means tmux
+	pressFn   func(pane, key string) error      // tests; nil means tmux
 }
 
 // paneEvery is how often a pane is re-captured for a phone watching it:
@@ -566,6 +571,8 @@ func (s *webServer) stream(w http.ResponseWriter, r *http.Request, every func() 
 type sendBody struct {
 	Text string `json:"text"` // typed into the session, then Enter
 	Key  string `json:"key"`  // a single key instead: enter, escape, 1, 2, y…
+	// Prompt: the key answers this prompt (from a notification) and no other.
+	Prompt string `json:"prompt"`
 }
 
 func (s *webServer) send(w http.ResponseWriter, r *http.Request) {
@@ -589,9 +596,18 @@ func (s *webServer) send(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "key not allowed", http.StatusBadRequest)
 			return
 		}
-		err = tmux.SendKey(se.TmuxPane, body.Key)
+		if body.Prompt != "" {
+			err = s.answerPrompt(se.ID, body.Prompt, body.Key)
+		} else {
+			err = tmux.SendKey(se.TmuxPane, body.Key)
+		}
 	} else if strings.TrimSpace(body.Text) != "" {
 		err = tmux.SendText(se.TmuxPane, body.Text)
+	}
+	if errors.Is(err, errPromptGone) {
+		s.logAction(r, "late answer %s to %s refused", body.Key, short(se.ID))
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
 	}
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -779,7 +795,8 @@ func (s *webServer) watch() {
 			}
 			switch {
 			case x.Status == store.Waiting:
-				s.notify(x, "⏸ "+label(x)+" is waiting", x.Detail)
+				x, body := s.promptPush(x)
+				s.notify(x, "⏸ "+label(x)+" is waiting", body)
 			case x.Status == store.Idle && prev == store.Working:
 				s.notify(x, "✅ "+label(x)+" finished", firstLine(x.LastMessage))
 			}
