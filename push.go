@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	gosync "sync"
 	"time"
@@ -27,6 +29,8 @@ var expoPushURL = "https://exp.host/--/api/v2/push/send"
 type pushDevice struct {
 	Device string    `json:"device,omitempty"`
 	Added  time.Time `json:"added"`
+	// Answers: this version of the app knows the "answers-N" categories.
+	Answers bool `json:"answers,omitempty"`
 }
 
 // pushTokens is the set of registered devices, kept in ~/.harness/push-tokens.json.
@@ -65,11 +69,18 @@ func (p *pushTokens) list() []string {
 	return out
 }
 
-func (p *pushTokens) add(token, device string) error {
+// devices is a snapshot of the registered devices by token.
+func (p *pushTokens) devices() map[string]pushDevice {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.load()
+}
+
+func (p *pushTokens) add(token, device string, answers bool) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	m := p.load()
-	m[token] = pushDevice{Device: device, Added: time.Now()}
+	m[token] = pushDevice{Device: device, Added: time.Now(), Answers: answers}
 	return p.save(m)
 }
 
@@ -98,8 +109,9 @@ func validPushToken(t string) bool {
 
 func (s *webServer) pushRegister(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		Token  string `json:"token"`
-		Device string `json:"device"`
+		Token   string `json:"token"`
+		Device  string `json:"device"`
+		Answers bool   `json:"answers"`
 	}
 	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<12)).Decode(&body); err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -109,7 +121,7 @@ func (s *webServer) pushRegister(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "not an Expo push token", http.StatusBadRequest)
 		return
 	}
-	if err := s.pushStore().add(body.Token, trim(body.Device, 80)); err != nil {
+	if err := s.pushStore().add(body.Token, trim(body.Device, 80), body.Answers); err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
@@ -163,15 +175,16 @@ var errNoDevices = errors.New("no device registered for push")
 // path on this server (e.g. /diffboard/design#d=…), which the app joins
 // with the server it is logged in to.
 func (s *webServer) deliverPush(se store.Session, title, body, link string) error {
-	tokens := s.pushStore().list()
+	devices := s.pushStore().devices()
+	tokens := slices.Sorted(maps.Keys(devices))
 	if len(tokens) == 0 {
 		return errNoDevices
 	}
-	category := ""
-	if se.Status == store.Waiting && se.TmuxPane != "" {
-		category = "waiting" // the app offers Enter / 1 / 2 / Esc on it
-	}
 	data := map[string]string{"status": se.Status}
+	waiting := se.Status == store.Waiting && se.TmuxPane != ""
+	if waiting && se.Prompt.ID != "" {
+		data["prompt"] = se.Prompt.ID // comes back with the answer, see answer.go
+	}
 	thread := "harness"
 	if se.ID != "" {
 		data["sessionId"], thread = se.ID, se.ID
@@ -182,6 +195,13 @@ func (s *webServer) deliverPush(se store.Session, title, body, link string) erro
 	badge := s.unreadCount()
 	msgs := make([]expoMessage, len(tokens))
 	for i, t := range tokens {
+		category := ""
+		if waiting {
+			category = "waiting" // the app offers Enter / 1 / 2 / Esc on it
+			if n := len(se.Prompt.Options); n > 0 && devices[t].Answers {
+				category = fmt.Sprintf("answers-%d", n) // just the numbers listed in the body
+			}
+		}
 		msgs[i] = expoMessage{To: t, Title: title, Body: trim(body, 300), Sound: "default", Priority: "high",
 			CategoryID: category, ThreadID: thread, Badge: &badge, Data: data}
 	}

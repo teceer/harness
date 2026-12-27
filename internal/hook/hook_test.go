@@ -188,3 +188,51 @@ func TestPaneFromEnv(t *testing.T) {
 		}
 	}
 }
+
+func TestPromptFollowsTheQuestion(t *testing.T) {
+	cfg, st := setup(t)
+	env := Env{TmuxPane: "%1"}
+	ev := func(rest string) store.Prompt {
+		t.Helper()
+		send(t, cfg, st, env, `{"session_id":"s1","cwd":"/tmp",`+rest+`}`)
+		return get(t, st, "s1").Prompt
+	}
+	ask := func(id, questions string) string {
+		return `"hook_event_name":"PreToolUse","tool_name":"AskUserQuestion","tool_use_id":"` + id + `","tool_input":{"questions":[` + questions + `]}`
+	}
+	const q = `{"question":"Wdrożyć?","options":[{"label":"Tak"},{"label":"Nie"}],"multiSelect":false}`
+	const waiting = `"hook_event_name":"Notification","notification_type":"permission_prompt","message":"Claude needs your permission"`
+
+	ev(ask("t1", q))
+	p := ev(waiting)
+	if p.ID != "t1" || p.Text != "Wdrożyć?" || strings.Join(p.Options, "|") != "Tak|Nie" {
+		t.Fatalf("question: %+v", p)
+	}
+	// A background agent working does not close the question.
+	ev(`"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"b1","agent_id":"a"`)
+	if p = ev(`"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"b1","agent_id":"a"`); p.ID != "t1" {
+		t.Fatalf("after a background tool: %+v", p)
+	}
+	if p = ev(`"hook_event_name":"PostToolUse","tool_name":"AskUserQuestion","tool_use_id":"t1"`); p.ID != "" {
+		t.Fatalf("after the answer: %+v", p)
+	}
+
+	// Answers one key cannot pick are not offered.
+	for _, qs := range []string{q + "," + q, strings.Replace(q, "false", "true", 1),
+		`{"question":"?","options":[{"label":"a"},{"label":"b"},{"label":"c"},{"label":"d"}]}`} {
+		if p = ev(ask("t2", qs)); p.ID != "t2" || p.Options != nil {
+			t.Errorf("%s: %+v", qs, p)
+		}
+	}
+	ev(`"hook_event_name":"UserPromptSubmit","prompt":"x"`)
+
+	// Permissions have no id of their own: each notification is a new one.
+	first := ev(waiting)
+	second := ev(waiting)
+	if first.ID == "" || first.ID == second.ID || first.Options != nil {
+		t.Errorf("permissions: %+v, %+v", first, second)
+	}
+	if p = ev(`"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"b2"`); p.ID != "" {
+		t.Errorf("after work resumed: %+v", p)
+	}
+}

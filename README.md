@@ -232,6 +232,11 @@ The native app (`apps/harness-mobile` in core11) registers its Expo push
 token with `POST /api/push/register`; from then on the same events are also
 sent as push notifications through the Expo Push Service (outbound HTTPS
 only), with Enter / 1 / 2 / Esc buttons when a session waits for an answer.
+When the agent asks one question with two or three options, the notification
+lists them in words (`1. Deploy`, `2. Wait`) and the buttons are just those
+numbers. An answer is bound to its prompt: if the session has moved on, the
+server refuses it (409) and the app says so. Every button needs the phone
+unlocked.
 Tokens live in `~/.harness/push-tokens.json`; devices Expo reports as gone
 are dropped. With the app set up, `notify_command` can go.
 

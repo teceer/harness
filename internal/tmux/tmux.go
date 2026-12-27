@@ -426,6 +426,11 @@ func Capture(pane string) (string, error) {
 	return run("capture-pane", "-e", "-p", "-J", "-t", pane)
 }
 
+// CapturePlain returns the visible screen as text, without colours.
+func CapturePlain(pane string) (string, error) {
+	return run("capture-pane", "-p", "-J", "-t", pane)
+}
+
 // CaptureGrid returns the visible screen as the terminal draws it, without
 // rejoining wrapped lines, and the pane's size in cells: a board preview
 // scales exactly that grid, so nothing is cut off.

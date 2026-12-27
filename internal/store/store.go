@@ -4,6 +4,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -48,6 +49,17 @@ type Session struct {
 	StatusSince    time.Time
 	MessageAt      time.Time // last prompt or reply; zero before the first one
 	ArchivedAt     time.Time // zero when not archived
+	Prompt         Prompt    // what the session waits for; zero when nothing
+}
+
+// Prompt identifies what a session is blocked on, so that an answer given
+// elsewhere (a push notification) can be matched to it. Text and Options
+// are set only for a question whose answers are known.
+type Prompt struct {
+	ID      string   `json:"id,omitempty"`
+	Tool    bool     `json:"tool,omitempty"` // ID is a tool_use_id (AskUserQuestion)
+	Text    string   `json:"text,omitempty"`
+	Options []string `json:"options,omitempty"`
 }
 
 // Live reports whether the session is supposed to have a running process.
@@ -91,6 +103,7 @@ var migrations = []string{
 	`ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE sessions ADD COLUMN message_at INTEGER NOT NULL DEFAULT 0;
 	UPDATE sessions SET message_at = status_since;`,
+	`ALTER TABLE sessions ADD COLUMN prompt TEXT NOT NULL DEFAULT '';`,
 }
 
 func migrate(db *sql.DB) error {
@@ -200,16 +213,17 @@ func (s *Store) Tx(fn func(*Tx) error) error {
 }
 
 const cols = `session_id, profile, config_dir, cwd, transcript_path, name, title, status, detail,
-	last_prompt, last_message, tmux_pane, pid, created_at, updated_at, status_since, archived_at, message_at`
+	last_prompt, last_message, tmux_pane, pid, created_at, updated_at, status_since, archived_at, message_at, prompt`
 
 type scanner interface{ Scan(...any) error }
 
 func scan(r scanner) (Session, error) {
 	var s Session
 	var created, updated, since, archived, message int64
+	var prompt string
 	err := r.Scan(&s.ID, &s.Profile, &s.ConfigDir, &s.Cwd, &s.TranscriptPath, &s.Name, &s.Title,
 		&s.Status, &s.Detail, &s.LastPrompt, &s.LastMessage, &s.TmuxPane, &s.PID,
-		&created, &updated, &since, &archived, &message)
+		&created, &updated, &since, &archived, &message, &prompt)
 	s.CreatedAt = time.Unix(created, 0)
 	s.UpdatedAt = time.Unix(updated, 0)
 	s.StatusSince = time.Unix(since, 0)
@@ -218,6 +232,9 @@ func scan(r scanner) (Session, error) {
 	}
 	if message > 0 {
 		s.MessageAt = time.Unix(message, 0)
+	}
+	if prompt != "" {
+		json.Unmarshal([]byte(prompt), &s.Prompt)
 	}
 	return s, err
 }

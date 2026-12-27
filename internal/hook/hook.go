@@ -24,17 +24,20 @@ import (
 
 // Input is the subset of the hook payload we use; unknown fields are ignored.
 type Input struct {
-	SessionID            string `json:"session_id"`
-	TranscriptPath       string `json:"transcript_path"`
-	Cwd                  string `json:"cwd"`
-	Event                string `json:"hook_event_name"`
-	Source               string `json:"source"` // SessionStart: startup|resume|clear|compact
-	Reason               string `json:"reason"` // SessionEnd
-	Prompt               string `json:"prompt"`
-	ToolName             string `json:"tool_name"`
-	NotificationType     string `json:"notification_type"`
-	Message              string `json:"message"`
-	LastAssistantMessage string `json:"last_assistant_message"`
+	SessionID      string `json:"session_id"`
+	TranscriptPath string `json:"transcript_path"`
+	Cwd            string `json:"cwd"`
+	Event          string `json:"hook_event_name"`
+	Source         string `json:"source"` // SessionStart: startup|resume|clear|compact
+	Reason         string `json:"reason"` // SessionEnd
+	Prompt         string `json:"prompt"`
+	ToolName       string `json:"tool_name"`
+	ToolUseID      string `json:"tool_use_id"`
+	// Raw: every tool has its own shape, only AskUserQuestion's is read.
+	ToolInput            json.RawMessage `json:"tool_input"`
+	NotificationType     string          `json:"notification_type"`
+	Message              string          `json:"message"`
+	LastAssistantMessage string          `json:"last_assistant_message"`
 }
 
 // Env is what the hook learns from its process environment.
@@ -182,6 +185,8 @@ func apply(tx *store.Tx, cfg *config.Config, in Input, env Env, now time.Time) e
 		s.ArchivedAt = time.Time{}
 	}
 
+	s.Prompt = nextPrompt(s.Prompt, in, now)
+
 	switch in.Event {
 	case "SessionStart":
 		s.SetStatus(store.Idle, now)
@@ -226,6 +231,71 @@ func apply(tx *store.Tx, cfg *config.Config, in Input, env Env, now time.Time) e
 		s.PID, s.TmuxPane = 0, ""
 	}
 	return tx.Put(s)
+}
+
+// nextPrompt tracks what the session waits for. A question of the agent
+// stays until its own answer or the end of the turn: background agents keep
+// reporting tools while it is open. Any other prompt (a permission) has no
+// id of its own, so it gets one and is dropped at the first sign of work.
+func nextPrompt(p store.Prompt, in Input, now time.Time) store.Prompt {
+	switch in.Event {
+	case "PreToolUse":
+		if in.ToolName == "AskUserQuestion" && in.ToolUseID != "" {
+			return questionPrompt(in)
+		}
+		if p.Tool {
+			return p
+		}
+	case "PostToolUse":
+		if p.Tool && p.ID != in.ToolUseID {
+			return p
+		}
+	case "Notification":
+		switch in.NotificationType {
+		case "idle_prompt":
+		case "auth_success":
+			return p
+		default:
+			if p.Tool {
+				return p
+			}
+			return store.Prompt{ID: "n-" + strconv.FormatInt(now.UnixNano(), 36)}
+		}
+	}
+	return store.Prompt{}
+}
+
+// questionPrompt reads an AskUserQuestion call. The answers are kept only
+// when one key picks one of them: a single question, one choice, two or
+// three options.
+func questionPrompt(in Input) store.Prompt {
+	p := store.Prompt{ID: in.ToolUseID, Tool: true}
+	var ask struct {
+		Questions []struct {
+			Question    string `json:"question"`
+			MultiSelect bool   `json:"multiSelect"`
+			Options     []struct {
+				Label string `json:"label"`
+			} `json:"options"`
+		} `json:"questions"`
+	}
+	if json.Unmarshal(in.ToolInput, &ask) != nil || len(ask.Questions) != 1 {
+		return p
+	}
+	q := ask.Questions[0]
+	if q.MultiSelect || len(q.Options) < 2 || len(q.Options) > 3 {
+		return p
+	}
+	var labels []string
+	for _, o := range q.Options {
+		l := strings.TrimSpace(o.Label)
+		if l == "" {
+			return p
+		}
+		labels = append(labels, l)
+	}
+	p.Text, p.Options = clip(q.Question, maxPrompt), labels
+	return p
 }
 
 // fillFromTranscript refreshes the title and, for Stop without a payload

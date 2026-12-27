@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -56,11 +57,19 @@ func (t *Tx) Put(s Session) error {
 	if !s.MessageAt.IsZero() {
 		message = s.MessageAt.Unix()
 	}
+	prompt := ""
+	if s.Prompt.ID != "" {
+		b, err := json.Marshal(s.Prompt)
+		if err != nil {
+			return err
+		}
+		prompt = string(b)
+	}
 	_, err := t.c.ExecContext(bgctx, `INSERT OR REPLACE INTO sessions (`+cols+`)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		s.ID, s.Profile, s.ConfigDir, s.Cwd, s.TranscriptPath, s.Name, s.Title, s.Status, s.Detail,
 		s.LastPrompt, s.LastMessage, s.TmuxPane, s.PID,
-		s.CreatedAt.Unix(), s.UpdatedAt.Unix(), s.StatusSince.Unix(), archived, message)
+		s.CreatedAt.Unix(), s.UpdatedAt.Unix(), s.StatusSince.Unix(), archived, message, prompt)
 	return err
 }
 
