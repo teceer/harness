@@ -103,8 +103,15 @@ var migrations = []string{
 	`ALTER TABLE sessions ADD COLUMN name TEXT NOT NULL DEFAULT '';`,
 	`ALTER TABLE sessions ADD COLUMN message_at INTEGER NOT NULL DEFAULT 0;
 	UPDATE sessions SET message_at = status_since;`,
-	`ALTER TABLE sessions ADD COLUMN prompt TEXT NOT NULL DEFAULT '';`,
 }
+
+// promptsTable is an addition older binaries can ignore, so it does not bump
+// user_version: every open session runs a `harness mcp` that reopens the
+// database and refuses a newer schema until that session is restarted.
+const promptsTable = `CREATE TABLE IF NOT EXISTS prompts (
+	session_id TEXT PRIMARY KEY,
+	prompt     TEXT NOT NULL
+)`
 
 func migrate(db *sql.DB) error {
 	var v int
@@ -143,7 +150,8 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
-	return nil
+	_, err := db.Exec(promptsTable)
+	return err
 }
 
 // Open opens (creating/migrating as needed) the state database. The first
@@ -213,7 +221,11 @@ func (s *Store) Tx(fn func(*Tx) error) error {
 }
 
 const cols = `session_id, profile, config_dir, cwd, transcript_path, name, title, status, detail,
-	last_prompt, last_message, tmux_pane, pid, created_at, updated_at, status_since, archived_at, message_at, prompt`
+	last_prompt, last_message, tmux_pane, pid, created_at, updated_at, status_since, archived_at, message_at`
+
+// selectCols adds the prompt, which lives in its own table.
+const selectCols = cols + `,
+	COALESCE((SELECT prompt FROM prompts p WHERE p.session_id = sessions.session_id), '')`
 
 type scanner interface{ Scan(...any) error }
 
@@ -242,7 +254,7 @@ func scan(r scanner) (Session, error) {
 var ErrNotFound = errors.New("session not found")
 
 func (s *Store) List() ([]Session, error) {
-	rows, err := s.db.Query(`SELECT ` + cols + ` FROM sessions ORDER BY updated_at DESC`)
+	rows, err := s.db.Query(`SELECT ` + selectCols + ` FROM sessions ORDER BY updated_at DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -260,7 +272,7 @@ func (s *Store) List() ([]Session, error) {
 
 // Find resolves a full id or a unique id prefix (as shown by 'harness ls').
 func (s *Store) Find(idOrPrefix string) (Session, error) {
-	rows, err := s.db.Query(`SELECT `+cols+` FROM sessions WHERE session_id = ? OR session_id LIKE ? ESCAPE '\' LIMIT 3`,
+	rows, err := s.db.Query(`SELECT `+selectCols+` FROM sessions WHERE session_id = ? OR session_id LIKE ? ESCAPE '\' LIMIT 3`,
 		idOrPrefix, escapeLike(idOrPrefix)+"%")
 	if err != nil {
 		return Session{}, err
